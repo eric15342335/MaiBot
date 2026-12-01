@@ -1763,7 +1763,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """调用 OpenAI 兼容的图片嵌入扩展协议（模板由 extra_params 提供）。"""
 
         model_info = request.model_info
-        validate_image_embedding_transport(self.api_provider.base_url)
+        await validate_image_embedding_transport(self.api_provider.base_url)
         input_template = extra_params.pop("image_embedding_input", None)
         body_template = extra_params.pop("image_embedding_body", None)
         encoded = base64.b64encode(request.image_bytes).decode("ascii")
@@ -1846,7 +1846,7 @@ class OpenaiClient(AdapterClient[AsyncStream[ChatCompletionChunk], ChatCompletio
         """
 
         model_info = request.model_info
-        validate_image_embedding_transport(self.api_provider.base_url)
+        await validate_image_embedding_transport(self.api_provider.base_url)
         native_request = build_native_image_embedding_request(
             protocol,
             base_url=self.api_provider.base_url,

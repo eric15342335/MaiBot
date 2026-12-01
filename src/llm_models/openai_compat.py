@@ -1,9 +1,13 @@
 from dataclasses import dataclass, field
-from ipaddress import ip_address
-from typing import Any, Mapping
+from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
+from typing import Any, Mapping, Set
 from urllib.parse import urlsplit
 
+import asyncio
+
 from src.config.model_configs import APIProvider, OpenAICompatibleAuthType
+
+from .exceptions import NetworkConnectionError
 
 
 @dataclass(slots=True)
@@ -47,22 +51,60 @@ def normalize_openai_base_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
-def validate_image_embedding_transport(base_url: str) -> None:
-    """图片二进制只通过 HTTPS 或明确的本机回环 HTTP 地址发送。"""
+# 允许 HTTP 的私有网络：回环、RFC 1918、链路本地和 IPv6 ULA。
+# 不用 is_private：它还包含 6to4、Teredo、NAT64 等会经公网转发的网段，且随 Python 版本变化。
+_PRIVATE_NETWORKS = tuple(
+    ip_network(network)
+    for network in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
+
+
+def _is_private_address(address: IPv4Address | IPv6Address) -> bool:
+    """判断地址是否属于本机回环或私有网络，IPv4 映射的 IPv6 地址按 IPv4 地址判断。"""
+    if isinstance(address, IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return any(address in network for network in _PRIVATE_NETWORKS)
+
+
+async def _resolve_host_addresses(host: str) -> Set[IPv4Address | IPv6Address]:
+    """在事件循环的线程池中解析主机名的全部地址；解析失败按连接异常处理，以便重试。"""
+    try:
+        address_infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+    except (OSError, UnicodeError) as exc:
+        raise NetworkConnectionError(f"图片嵌入服务主机名无法解析: {host}") from exc
+    if not address_infos:
+        raise NetworkConnectionError(f"图片嵌入服务主机名无法解析: {host}")
+    return {ip_address(sockaddr[0]) for *_, sockaddr in address_infos}
+
+
+async def validate_image_embedding_transport(base_url: str) -> None:
+    """图片二进制只通过 HTTPS 或本机回环、私有网络的 HTTP 地址发送。"""
     parsed = urlsplit(normalize_openai_base_url(base_url))
     if parsed.scheme == "https" and parsed.hostname:
         return
     host = parsed.hostname or ""
-    if parsed.scheme == "http":
+    detail = ""
+    if parsed.scheme == "http" and host:
         if host.lower() == "localhost":
             return
         try:
-            address = ip_address(host)
+            addresses = {ip_address(host)}
         except ValueError:
-            address = None
-        if address is not None and address.is_loopback:
+            addresses = await _resolve_host_addresses(host)
+        public_addresses = sorted(str(address) for address in addresses if not _is_private_address(address))
+        if not public_addresses:
             return
-    raise ValueError("图片嵌入服务必须使用 HTTPS；仅本机回环地址允许 HTTP，请修改 Provider 地址")
+        detail = f"（非私有网络地址: {', '.join(public_addresses)}）"
+    raise ValueError(f"图片嵌入服务必须使用 HTTPS；仅本机回环或私有网络地址允许 HTTP，请修改 Provider 地址{detail}")
 
 
 def _build_auth_header_value(prefix: str, api_key: str) -> str:
